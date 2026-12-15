@@ -1,7 +1,6 @@
 import threading
-import time
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -19,7 +18,6 @@ class CacheEntry:
     query_embedding: np.ndarray
     result: Any
     dominant_cluster: int
-    timestamp: float = field(default_factory=time.time)
 
 
 @dataclass
@@ -43,6 +41,7 @@ class SemanticCache:
         self.max_entries = max_entries
 
         self._buckets: Dict[int, OrderedDict[str, CacheEntry]] = {}
+        self._recency: OrderedDict[Tuple[int, str], None] = OrderedDict()
 
         self._hit_count = 0
         self._miss_count = 0
@@ -74,6 +73,7 @@ class SemanticCache:
                 cid = best_entry.dominant_cluster
                 bucket = self._buckets[cid]
                 bucket.move_to_end(best_entry.query_text)
+                self._recency.move_to_end((cid, best_entry.query_text))
                 return CacheHitResult(
                     matched_query=best_entry.query_text,
                     similarity_score=round(best_sim, 4),
@@ -103,43 +103,35 @@ class SemanticCache:
             if cid not in self._buckets:
                 self._buckets[cid] = OrderedDict()
 
-            self._buckets[cid][query_text] = entry
+            bucket = self._buckets[cid]
+            bucket[query_text] = entry
+            bucket.move_to_end(query_text)
+            key = (cid, query_text)
+            self._recency[key] = None
+            self._recency.move_to_end(key)
 
-            if self._total_entries() > self.max_entries:
+            if len(self._recency) > self.max_entries:
                 self._evict_lru()
 
-    def _total_entries(self) -> int:
-        return sum(len(b) for b in self._buckets.values())
-
     def _evict_lru(self) -> None:
-        oldest_time = float("inf")
-        oldest_cid = None
-        oldest_key = None
-
-        for cid, bucket in self._buckets.items():
-            if bucket:
-                key = next(iter(bucket))
-                entry = bucket[key]
-                if entry.timestamp < oldest_time:
-                    oldest_time = entry.timestamp
-                    oldest_cid = cid
-                    oldest_key = key
-
-        if oldest_cid is not None and oldest_key is not None:
-            del self._buckets[oldest_cid][oldest_key]
+        (cid, query_text), _ = self._recency.popitem(last=False)
+        bucket = self._buckets[cid]
+        del bucket[query_text]
+        if not bucket:
+            del self._buckets[cid]
 
     def clear(self) -> None:
         with self._lock:
             self._buckets.clear()
+            self._recency.clear()
             self._hit_count = 0
             self._miss_count = 0
 
     def stats(self) -> Dict[str, Any]:
         with self._lock:
-            total = self._total_entries()
             total_queries = self._hit_count + self._miss_count
             return {
-                "total_entries": total,
+                "total_entries": len(self._recency),
                 "hit_count": self._hit_count,
                 "miss_count": self._miss_count,
                 "hit_rate": round(self._hit_count / total_queries, 3) if total_queries > 0 else 0.0,
